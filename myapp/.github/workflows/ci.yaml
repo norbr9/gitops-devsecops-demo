@@ -1,0 +1,145 @@
+on:
+  pull_request:
+    branches: [ master ]
+  push:
+    branches: [ master ]
+  workflow_dispatch:
+
+env:
+  IMAGE_NAME: devsecopsdemo2026
+
+jobs:
+  semgrep-sast:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    container:
+      image: returntocorp/semgrep:1.141.0@sha256:9189e3bd81e6081b9c7ed40eb51ad6ed4e5b2937a1925e5b203b44899b2c0001
+    steps:
+      - name: clone application source code
+        uses: actions/checkout@v4
+      - name: table output
+        run: semgrep scan
+      - name: sarif output
+        run: semgrep scan --sarif --output semgrep.sarif
+      - name: save report as pipeline artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: semgrep.sarif
+          path: semgrep.sarif
+
+
+  osv-scan:
+    permissions:
+      contents: read
+    name: Run OSV SCA
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: OSV Table output
+        run: |
+          set +e
+          docker run --rm -v "$PWD:/src" ghcr.io/google/osv-scanner:latest --recursive /src
+          code=$?
+          if [ "$code" -gt 1 ]; then
+            echo "OSV-Scanner failed unexpectedly (exit $code)"
+            exit $code
+          fi
+          echo "OSV scan completed (exit $code)"
+      - name: OSV SARIF output
+        run: |
+          set +e
+          docker run --rm -v "$PWD:/src" ghcr.io/google/osv-scanner:latest --recursive --format sarif --output /src/osv.sarif /src
+          code=$?
+          if [ "$code" -gt 1 ]; then
+            echo "OSV-Scanner failed unexpectedly (exit $code)"
+            exit $code
+          fi
+          echo "OSV scan completed (exit $code)"
+      - name: Upload OSV results
+        uses: actions/upload-artifact@v4
+        with:
+          name: osv.sarif
+          path: osv.sarif
+
+
+
+  ci:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v4
+        with:
+          go-version: '1.24.3'
+
+      - name: Run unit tests
+        run: go test ./... -v
+
+      - name: Setup Node (for semantic-release)
+        if: github.ref == 'refs/heads/master'
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Semantic Release
+        if: github.ref == 'refs/heads/master'
+        id: semrel
+        uses: cycjimmy/semantic-release-action@v5
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Determine image tag
+        id: vars
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == "refs/heads/master" ]]; then
+            # Use semantic-release version if a release was published
+            if [[ "${{ steps.semrel.outputs.new_release_published }}" == "true" && -n "${{ steps.semrel.outputs.new_release_version }}" ]]; then
+              echo "IMAGE_TAG=${{ steps.semrel.outputs.new_release_version }}" >> $GITHUB_ENV
+              echo "PUSH_OK=true" >> $GITHUB_ENV
+            else
+              # CI still runs on master even without a new release
+              echo "IMAGE_TAG=ci-${GITHUB_SHA:0:7}" >> $GITHUB_ENV
+              echo "PUSH_OK=false" >> $GITHUB_ENV
+            fi
+          else
+            # Feature branch tag: fb-branch_name_timestamp
+            BRANCH_NAME=$(echo "${GITHUB_REF##*/}" | tr '/' '-')
+            TIMESTAMP=$(date +%Y%m%d%H%M%S)
+            echo "IMAGE_TAG=fb-${BRANCH_NAME}_${TIMESTAMP}" >> $GITHUB_ENV
+            echo "PUSH_OK=false" >> $GITHUB_ENV
+          fi
+          echo "Resolved IMAGE_TAG=${IMAGE_TAG}; PUSH_OK=${PUSH_OK}"
+
+      - name: Configure AWS credentials
+        if: env.PUSH_OK == 'true'
+        uses: aws-actions/configure-aws-credentials@v2
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: "eu-north-1"
+
+      - name: Login to Amazon ECR
+        if: env.PUSH_OK == 'true'
+        uses: aws-actions/amazon-ecr-login@v1
+
+      - name: Build and (conditionally) push container image to ECR
+        id: build_and_push
+        uses: docker/build-push-action@v4
+        with:
+          context: .
+          file: ./Dockerfile
+          push: ${{ env.PUSH_OK == 'true' }}
+          tags: 138410486277.dkr.ecr.eu-north-1.amazonaws.com/${{ env.IMAGE_NAME }}:${{ env.IMAGE_TAG }}
+        env:
+          DOCKER_BUILDKIT: 1
